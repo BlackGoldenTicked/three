@@ -227,3 +227,48 @@ test("done todos sink below the ones still open", async () => {
   await app.press("text:买牛奶");
   expect(app.texts().indexOf("买牛奶")).toBeLessThan(app.texts().indexOf("写周报"));
 });
+
+/* ---- 贴边吸附：2 像素竖条，鼠标靠上去展开 ---- */
+
+const EDGE = "three.edge";
+const STRIP = "label:THREE 边缘竖条，鼠标靠上去展开";
+
+test("上次吸在边上：这次启动就是竖条，不显示面板", async () => {
+  const app = await open("./App.tsx", {
+    storage: { [KEY]: SEED, [EDGE]: JSON.stringify({ side: "left", display: null }) },
+  });
+  await app.waitFor(STRIP);
+  expect(app.texts()).not.toContain("买牛奶");
+  expect(app.texts()).not.toContain("1 项待办 / 共 2 项");
+});
+
+test("右边也能吸", async () => {
+  const app = await open("./App.tsx", {
+    storage: { [KEY]: SEED, [EDGE]: JSON.stringify({ side: "right", display: null }) },
+  });
+  await app.waitFor(STRIP);
+  expect(app.texts()).not.toContain("买牛奶");
+});
+
+test("鼠标靠上去竖条就展开成完整面板", async () => {
+  const app = await open("./App.tsx", {
+    storage: { [KEY]: SEED, [EDGE]: JSON.stringify({ side: "left", display: null }) },
+  });
+  await app.waitFor(STRIP);
+  await app.hover(STRIP);
+  await app.waitFor("text:买牛奶");
+  expect(app.texts()).toContain("1 项待办 / 共 2 项");
+  expect(app.texts()).toContain("写周报");
+});
+
+test("没吸过边：照常开完整面板", async () => {
+  const app = await open("./App.tsx", { storage: { [KEY]: SEED } });
+  await app.waitFor("text:买牛奶");
+  expect(app.texts()).toContain("1 项待办 / 共 2 项");
+});
+
+test("吸附存档坏了就当没吸过", async () => {
+  const app = await open("./App.tsx", { storage: { [KEY]: SEED, [EDGE]: "{不是 json" } });
+  await app.waitFor("text:买牛奶");
+  expect(app.texts()).toContain("1 项待办 / 共 2 项");
+});

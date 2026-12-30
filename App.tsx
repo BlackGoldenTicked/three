@@ -16,7 +16,7 @@ import {
   type ViewStyle,
 } from "nsh";
 import { DatePicker, Input } from "nsh/base";
-import { Application, currentWindow, Tray } from "nsh/desktop";
+import { Application, currentWindow, type Display, displays, Tray } from "nsh/desktop";
 import { drawIcon, type IconState } from "./icon";
 import { Calendar as Cal, Dock } from "three-native";
 
@@ -42,13 +42,15 @@ type CalEvent = {
   location: string;
 };
 type Filter = "all" | "active" | "done" | "calendar" | "trash";
-type Mode = "full" | "mini" | "bar";
+type Mode = "full" | "mini" | "bar" | "edge";
 
 /* 回收站里的一条：任务本身 + 被清掉的时间。恢复时把 clearedAt 去掉。 */
 type Trashed = Todo & { clearedAt: number };
 
 const STORE_KEY = "three.todos";
 const TRASH_KEY = "three.trash";
+/* 吸附到哪块屏的哪条边：下次启动原样贴回去。null 表示没吸附。 */
+const EDGE_KEY = "three.edge";
 /* 回收站最多留这么多条，超了把最老的挤掉（连它写进日历的事件一起删）。 */
 const TRASH_MAX = 200;
 const MONO = "Menlo, Monaco, 'Courier New', monospace";
@@ -62,6 +64,22 @@ const MINI_H = 44;
 const BAR_W = 277;
 const BAR_IDLE_W = 277;
 const BAR_H = 28;
+
+/* ---- 贴边吸附 ---- */
+/* 窗口拖到屏幕左 / 右边缘就收成一条 2 像素的竖条，鼠标靠上去再展开。
+   竖条本身只有 2 像素，但窗口留 10 像素宽：多出来的 8 像素是透明的命中区，
+   2 像素的窗口鼠标根本戳不中（macOS 的自动隐藏菜单栏也是这么做的）。 */
+const EDGE_STRIP_W = 2;
+const EDGE_HIT_W = 10;
+const EDGE_H = 320;
+/* 展开就是完整面板：宽度高度都跟面板一样，布局一行都不用改。 */
+const EDGE_OPEN_W = FULL_W;
+const EDGE_OPEN_H = FULL_H;
+/* 离边缘多近算吸附（拖放手时判定）；脱扣要离得更远，免得手一抖就弹开。 */
+const EDGE_SNAP = 14;
+const EDGE_UNSNAP = 48;
+/* 展开后鼠标移开多久收起。留一点余量：鼠标从面板挪到日期弹层上不算离开。 */
+const EDGE_CLOSE_MS = 450;
 const PANEL_BORDER = "#3a3a40";
 const GREEN = "#63f5a0";
 const GREY = "#6e6e73";
@@ -699,9 +717,16 @@ const mode = signal<Mode>("full");
 
 type Win = ReturnType<typeof currentWindow>;
 
+/* 程序自己动窗口（改尺寸、贴边、复位）也会触发 boundsChange。记下动手的时间，
+   那之后一小段回声一律不认 —— 否则刚展开面板，窗口自己那次 resize 就被当成了
+   "用户拖到了边缘"，凭空吸上去。只有用户在拖的才算。 */
+let edgeMovedAt = 0;
+const EDGE_ECHO_MS = 700;
+
 function sizeTo(win: Win, width: number, height: number, lock: boolean) {
   try {
     win.set({ minSize: null, maxSize: null });
+    edgeMovedAt = Date.now();
     win.setBounds({ size: { width, height }, animated: true });
     if (lock) {
       win.set({ minSize: { width, height }, maxSize: { width, height } });
@@ -711,19 +736,238 @@ function sizeTo(win: Win, width: number, height: number, lock: boolean) {
   }
 }
 
+/* 离开吸附形态：把 edge 状态清干净，窗口属性（阴影、尺寸锁）恢复成面板的样子。 */
+function leaveEdgeState(win: Win) {
+  if (mode() !== "edge") return;
+  edgeSide.set(null);
+  edgeOpen.set(false);
+  edgeDisplay.set(null);
+  cancelEdgeClose();
+  try {
+    win.set({ shadow: true, minSize: null, maxSize: null });
+  } catch (_) {}
+  persistEdge();
+}
+
 function showFull(win: Win) {
+  leaveEdgeState(win);
   mode.set("full");
   sizeTo(win, FULL_W, FULL_H, true);
 }
 
 function collapseToMini(win: Win) {
+  leaveEdgeState(win);
   mode.set("mini");
   sizeTo(win, MINI_W, MINI_H, false);
 }
 
 function minimizeToBar(win: Win) {
+  leaveEdgeState(win);
   mode.set("bar");
   sizeTo(win, remaining() ? BAR_W : BAR_IDLE_W, BAR_H, false);
+}
+
+/* ---- 贴边吸附：屏幕左 / 右边缘的 2 像素竖条 ---- */
+
+type EdgeSide = "left" | "right";
+
+/* 吸在哪条边、展没展开、贴在哪块屏。display 记 id 而不是对象：屏幕拔了再插回来
+   id 不变，对象得重新从 displays() 里找。 */
+const edgeSide = signal<EdgeSide | null>(null);
+const edgeOpen = signal(false);
+const edgeDisplay = signal<string | null>(null);
+
+function clamp(v: number, lo: number, hi: number): number {
+  return Math.min(Math.max(v, lo), Math.max(lo, hi));
+}
+
+/* 窗口压在哪块屏上：重叠面积最大的那块。`state().display` 给的是"占得最多的
+   那块"，但拖动途中 state 可能还没跟上，自己算一遍更稳。 */
+function displayUnder(win: Win, b?: { origin: { x: number; y: number }; size: { width: number; height: number } }): Display | null {
+  const all = displays();
+  if (!all.length) return null;
+  const box = b ?? win.state()?.bounds;
+  if (!box) return all.find((d) => d.primary) ?? all[0];
+  let best: Display | null = null;
+  let bestArea = 0;
+  for (const d of all) {
+    const ox = Math.min(box.origin.x + box.size.width, d.bounds.origin.x + d.bounds.size.width) - Math.max(box.origin.x, d.bounds.origin.x);
+    const oy = Math.min(box.origin.y + box.size.height, d.bounds.origin.y + d.bounds.size.height) - Math.max(box.origin.y, d.bounds.origin.y);
+    if (ox <= 0 || oy <= 0) continue;
+    const area = ox * oy;
+    if (area > bestArea) {
+      bestArea = area;
+      best = d;
+    }
+  }
+  return best ?? all.find((d) => d.primary) ?? all[0];
+}
+
+function displayById(id: string | null): Display | null {
+  if (!id) return null;
+  return displays().find((d) => d.id === id) ?? null;
+}
+
+/* 贴边后的窗口框：贴可见区域的边（避开菜单栏和 Dock），垂直居中。 */
+function edgeFrame(d: Display, side: EdgeSide, open: boolean) {
+  const vis = d.visibleBounds;
+  const width = open ? EDGE_OPEN_W : EDGE_HIT_W;
+  const height = open ? EDGE_OPEN_H : EDGE_H;
+  const x = side === "left" ? vis.origin.x : vis.origin.x + vis.size.width - width;
+  const y = clamp(Math.round(vis.origin.y + (vis.size.height - height) / 2), vis.origin.y, vis.origin.y + vis.size.height - height);
+  return { x, y, width, height };
+}
+
+/* 把窗口摆到贴边位置。展开 / 收起、换屏、屏幕改了排列都走这里。 */
+function applyEdge(win: Win, animated = true) {
+  const side = edgeSide();
+  if (mode() !== "edge" || !side) return;
+  const d = displayById(edgeDisplay()) ?? displayUnder(win);
+  if (!d) return;
+  const f = edgeFrame(d, side, edgeOpen());
+  try {
+    win.set({ minSize: null, maxSize: null, resizable: false, shadow: edgeOpen() });
+    edgeMovedAt = Date.now();
+    win.setBounds({ origin: { x: f.x, y: f.y }, size: { width: f.width, height: f.height }, animated });
+  } catch (e) {
+    notice.set("贴边失败：" + errorMessage(e));
+  }
+}
+
+function persistEdge() {
+  const side = edgeSide();
+  const value = side ? { side, display: edgeDisplay() } : null;
+  Storage.setItem(EDGE_KEY, JSON.stringify(value)).catch(() => {});
+}
+
+function enterEdge(win: Win, side: EdgeSide) {
+  const d = displayUnder(win);
+  mode.set("edge");
+  edgeSide.set(side);
+  edgeOpen.set(false);
+  edgeDisplay.set(d?.id ?? null);
+  cancelEdgeClose();
+  applyEdge(win);
+  persistEdge();
+  notice.set(side === "left" ? "已吸附到左边缘，鼠标靠上去展开" : "已吸附到右边缘，鼠标靠上去展开");
+}
+
+/* 拖离边缘：回到完整面板，位置夹回屏幕里（竖条贴边时窗口可能半截在屏外）。 */
+function leaveEdge(win: Win) {
+  const d = displayUnder(win);
+  leaveEdgeState(win);
+  mode.set("full");
+  try {
+    win.set({ shadow: true, minSize: { width: FULL_W, height: FULL_H }, maxSize: { width: FULL_W, height: FULL_H } });
+    edgeMovedAt = Date.now();
+    const st = win.state();
+    const vis = d?.visibleBounds;
+    const origin = st && vis
+      ? {
+          x: clamp(st.bounds.origin.x, vis.origin.x, vis.origin.x + vis.size.width - FULL_W),
+          y: clamp(st.bounds.origin.y, vis.origin.y, vis.origin.y + vis.size.height - FULL_H),
+        }
+      : undefined;
+    win.setBounds({ origin, size: { width: FULL_W, height: FULL_H }, animated: true });
+  } catch (e) {
+    notice.set("恢复面板失败：" + errorMessage(e));
+  }
+  notice.set("已离开边缘");
+}
+
+/* 拖放手时判定：窗口外框离所在屏幕的哪条边够近。 */
+function snapSide(win: Win, b: { origin: { x: number; y: number }; size: { width: number; height: number } }): EdgeSide | null {
+  const d = displayUnder(win, b);
+  if (!d) return null;
+  const vis = d.visibleBounds;
+  if (b.origin.x - vis.origin.x <= EDGE_SNAP) return "left";
+  if (vis.origin.x + vis.size.width - (b.origin.x + b.size.width) <= EDGE_SNAP) return "right";
+  return null;
+}
+
+/* 已经在吸附形态里、又被拖离边缘多远算脱扣。 */
+function unsnapped(win: Win, b: { origin: { x: number; y: number }; size: { width: number; height: number } }): boolean {
+  const side = edgeSide();
+  if (!side) return true;
+  const d = displayById(edgeDisplay()) ?? displayUnder(win, b);
+  if (!d) return true;
+  const vis = d.visibleBounds;
+  const gap = side === "left" ? b.origin.x - vis.origin.x : vis.origin.x + vis.size.width - (b.origin.x + b.size.width);
+  return gap > EDGE_UNSNAP;
+}
+
+let edgeCloseTimer: ReturnType<typeof setTimeout> | null = null;
+
+function cancelEdgeClose() {
+  if (edgeCloseTimer !== null) {
+    clearTimeout(edgeCloseTimer);
+    edgeCloseTimer = null;
+  }
+}
+
+function openEdge(win: Win) {
+  cancelEdgeClose();
+  if (mode() !== "edge" || edgeOpen()) return;
+  edgeOpen.set(true);
+  applyEdge(win);
+}
+
+function scheduleCloseEdge(win: Win) {
+  cancelEdgeClose();
+  edgeCloseTimer = setTimeout(() => {
+    edgeCloseTimer = null;
+    if (mode() !== "edge" || !edgeOpen()) return;
+    edgeOpen.set(false);
+    applyEdge(win);
+  }, EDGE_CLOSE_MS);
+}
+
+/* 竖条的颜色：最要紧的那条未完成任务有多急。没有任务就是绿色 —— 一眼看出
+   "都清完了"。跟蓝条、Dock 图标说的是同一批任务（priority()）。 */
+function edgeColor(): string {
+  const top = priority().find((t) => !t.done);
+  if (!top) return GREEN;
+  return SLACK[slackOf(top, clock())].color;
+}
+
+/* 竖条本体：2 像素宽的线，贴屏幕外侧；窗口剩下的 8 像素是透明的命中区。 */
+function EdgeStrip(props: { win: Win }) {
+  const left = () => edgeSide() === "left";
+  return (
+    <View
+      onMouseEnter={() => openEdge(props.win)}
+      accessibilityLabel="THREE 边缘竖条，鼠标靠上去展开"
+      style={{
+        flex: 1,
+        flexDirection: "row",
+        justifyContent: left() ? "flex-start" : "flex-end",
+      }}
+    >
+      <View
+        style={{
+          width: EDGE_STRIP_W,
+          /* 只给宽度：高度靠外层的 stretch 撑满。不能写 flex:1 —— 横向容器里
+             它会把 2 像素撑成整个窗口宽。 */
+          alignSelf: "stretch",
+          backgroundColor: edgeColor(),
+          borderRadius: EDGE_STRIP_W / 2,
+        }}
+      />
+    </View>
+  );
+}
+
+/* 展开态：就是完整面板，外面套一层收鼠标移出事件。 */
+function EdgePanel(props: { win: Win }) {
+  return (
+    <View
+      onMouseEnter={() => cancelEdgeClose()}
+      onMouseLeave={() => scheduleCloseEdge(props.win)}
+      style={{ flex: 1 }}
+    >
+      <FullPanel win={props.win} />
+    </View>
+  );
 }
 
 function MiniBar(props: { win: Win }) {
@@ -1695,6 +1939,62 @@ function App() {
     }
   });
 
+  /* 贴边吸附：拖放手时看窗口离所在屏幕的左 / 右边缘够不够近。够近就收成 2 像素
+     竖条；已经在竖条形态里又被拖远，就脱扣回完整面板。自己 setBounds 的回声
+     不算 —— 那不是用户在拖。 */
+  win.on("boundsChange", (e) => {
+    if (Date.now() - edgeMovedAt < EDGE_ECHO_MS) return;
+    if (mode() === "edge") {
+      if (unsnapped(win, e.bounds)) {
+        leaveEdge(win);
+      } else {
+        /* 还在吸附范围内但被拽歪了：像磁铁一样吸回精确的贴边位置。 */
+        applyEdge(win);
+      }
+      return;
+    }
+    const side = snapSide(win, e.bounds);
+    if (side) enterEdge(win, side);
+  });
+
+  /* 窗口被拖到另一块屏：重新贴那块屏的边。 */
+  win.on("displayChange", () => {
+    if (mode() !== "edge") return;
+    const d = displayUnder(win);
+    if (!d || d.id === edgeDisplay()) return;
+    edgeDisplay.set(d.id);
+    persistEdge();
+    applyEdge(win);
+  });
+
+  /* 屏幕插拔、排列改动（displays 是响应式的）：竖条可能已经贴在不存在的边上，
+     或者那块屏变小了，重新摆一次。 */
+  effect(() => {
+    displays();
+    if (mode() !== "edge") return;
+    untracked(() => applyEdge(win, false));
+  });
+
+  /* 上次退出时吸在边上：这次启动原样贴回去。 */
+  void (async () => {
+    try {
+      const raw = await Storage.getItem(EDGE_KEY);
+      if (!raw) return;
+      const saved: unknown = JSON.parse(raw);
+      if (!saved || typeof saved !== "object") return;
+      const side = (saved as { side?: unknown }).side;
+      if (side !== "left" && side !== "right") return;
+      const display = (saved as { display?: unknown }).display;
+      mode.set("edge");
+      edgeSide.set(side);
+      edgeOpen.set(false);
+      edgeDisplay.set(typeof display === "string" ? display : null);
+      applyEdge(win, false);
+    } catch (_) {
+      /* 存档坏了就不吸，正常开面板 */
+    }
+  })();
+
   /* 时钟：每 30 秒走一次，时间充裕度的颜色跟着变。 */
   effect(() => {
     const id = setInterval(() => clock.set(Date.now()), 30000);
@@ -1744,6 +2044,7 @@ function App() {
     if (mode() !== "bar") return;
     const idle = remaining() === 0;
     try {
+      edgeMovedAt = Date.now();
       win.setBounds({ size: { width: idle ? BAR_IDLE_W : BAR_W, height: BAR_H }, animated: true });
     } catch (_) {}
   });
@@ -1793,11 +2094,23 @@ function App() {
   });
 
   return (
-    <If when={mode() === "bar"} else={
-      <If when={mode() === "mini"} else={<FullPanel win={win} />}>
-        <MiniPanel win={win} />
-      </If>
-    }>
+    <If
+      when={mode() === "bar"}
+      else={
+        <If
+          when={mode() === "mini"}
+          else={
+            <If when={mode() === "edge"} else={<FullPanel win={win} />}>
+              <If when={edgeOpen()} else={<EdgeStrip win={win} />}>
+                <EdgePanel win={win} />
+              </If>
+            </If>
+          }
+        >
+          <MiniPanel win={win} />
+        </If>
+      }
+    >
       <BarPanel win={win} />
     </If>
   );
