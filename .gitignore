@@ -1,0 +1,7 @@
+.nsh/
+target/
+ext/*/target/
+dist/
+.workbuddy/
+.DS_Store
+*.log

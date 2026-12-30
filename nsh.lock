@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "three-native",
+      "version": "0.1.0",
+      "path": "ext/three-native",
+      "module": "three-native"
+    }
+  ]
+}

@@ -1,0 +1,97 @@
+name: build
+
+# 每次推送都重新出两个架构的包：苹果芯片（arm64）和英特尔（x86_64）。
+# 打 v* 标签时把两个包挂到一个 Release 上。
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  # nsh CLI 必须和 ext/three-native/Cargo.toml 里的 nsh-core 版本对齐：Rust 侧按
+  # crates.io 上跟 CLI 同版本的 nsh-core 编译，版本错位会直接编不过。
+  NSH_VERSION: v0.7.2
+
+jobs:
+  check:
+    name: 类型检查
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: 缓存 cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            ext/three-native/target
+          key: cargo-check-${{ runner.os }}-${{ hashFiles('ext/three-native/Cargo.lock') }}
+          restore-keys: cargo-check-${{ runner.os }}-
+      - name: 安装 nsh ${{ env.NSH_VERSION }}
+        run: curl -fsSL https://nsh.dev/install.sh | sh
+        env:
+          NSH_VERSION: ${{ env.NSH_VERSION }}
+      - run: nsh check
+
+  package:
+    name: 打包 ${{ matrix.arch }}
+    # arm64 用苹果芯片 runner，x86_64 用 GitHub 最后一个英特尔镜像。
+    # 两个都在本机架构上打包，nsh 直接用预编译 runtime，不用交叉编译。
+    # macos-13 已于 2025-12 退役，退役的标签不会报错，只会永远排队。
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: x86_64
+            runner: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: 缓存 cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            ext/three-native/target
+          key: cargo-${{ matrix.arch }}-${{ hashFiles('ext/three-native/Cargo.lock') }}
+          restore-keys: cargo-${{ matrix.arch }}-
+      - name: 安装 nsh ${{ env.NSH_VERSION }}
+        run: curl -fsSL https://nsh.dev/install.sh | sh
+        env:
+          NSH_VERSION: ${{ env.NSH_VERSION }}
+      - name: 打包
+        run: ./scripts/package-macos.sh ${{ matrix.arch }} dist
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: THREE-${{ matrix.arch }}
+          path: dist/THREE-${{ matrix.arch }}.zip
+          if-no-files-found: error
+
+  release:
+    name: 发布 Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: THREE-*
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*.zip
+          generate_release_notes: true

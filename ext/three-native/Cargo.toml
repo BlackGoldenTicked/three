@@ -1,0 +1,46 @@
+[package]
+name = "three-native"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+nsh-core = "0.7.2"
+serde_json = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = { version = "0.6", features = ["alloc"] }
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", features = [
+    "std",
+    "objc2-core-foundation",
+    "NSApplication",
+    "NSCell",
+    "NSControl",
+    "NSDockTile",
+    "NSImage",
+    "NSImageView",
+    "NSResponder",
+    "NSView",
+] }
+objc2-event-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "EKCalendar",
+    "EKCalendarItem",
+    "EKEvent",
+    "EKEventStore",
+    "EKObject",
+    "EKTypes",
+    "block2",
+] }
+objc2-foundation = { version = "0.3.2", features = [
+    "NSArray",
+    "NSData",
+    "NSDate",
+    "NSError",
+    "NSGeometry",
+    "NSPredicate",
+    "NSString",
+] }
