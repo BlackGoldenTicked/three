@@ -41,10 +41,16 @@ type CalEvent = {
   calendar: string;
   location: string;
 };
-type Filter = "all" | "active" | "done" | "calendar";
+type Filter = "all" | "active" | "done" | "calendar" | "trash";
 type Mode = "full" | "mini" | "bar";
 
+/* 回收站里的一条：任务本身 + 被清掉的时间。恢复时把 clearedAt 去掉。 */
+type Trashed = Todo & { clearedAt: number };
+
 const STORE_KEY = "three.todos";
+const TRASH_KEY = "three.trash";
+/* 回收站最多留这么多条，超了把最老的挤掉（连它写进日历的事件一起删）。 */
+const TRASH_MAX = 200;
 const MONO = "Menlo, Monaco, 'Courier New', monospace";
 
 const FULL_W = 420;
@@ -142,6 +148,7 @@ const FILTERS: { id: Filter; label: string }[] = [
   { id: "active", label: "待办" },
   { id: "done", label: "已完成" },
   { id: "calendar", label: "日历" },
+  { id: "trash", label: "回收站" },
 ];
 
 /* 5x7 dot-matrix alphabet: one string per row, 1 = lit dot. */
@@ -242,6 +249,8 @@ function dueLabel(ms: number, now: number): string {
 /* ---- 待办数据 ---- */
 
 const todos = signal<Todo[]>([]);
+/* 回收站：清除和删除都不再真删，先进这里，随时能恢复。 */
+const trash = signal<Trashed[]>([]);
 const filter = signal<Filter>("all");
 const draft = signal("");
 const draftQuadrant = signal(3);
@@ -314,7 +323,8 @@ function visible(): Todo[] {
   const f = filter();
   if (f === "active") return list.filter((t) => !t.done);
   if (f === "done") return list.filter((t) => t.done);
-  if (f === "calendar") return [];
+  /* 日历和回收站各有自己的视图，列表区不画任务行 */
+  if (f === "calendar" || f === "trash") return [];
   /* 完成的沉到下面，没完成的留在上面。两组内部保持原来的先后（新的在前），
      只挪组、不重排 —— 勾掉一条，它就落到已完成那堆的最后。 */
   return [...list.filter((t) => !t.done), ...list.filter((t) => t.done)];
@@ -360,9 +370,25 @@ function parseTodos(raw: string | null): Todo[] {
   return parsed.map(normalizeTodo).filter((t): t is Todo => t !== null);
 }
 
+function normalizeTrashed(raw: unknown): Trashed | null {
+  const t = normalizeTodo(raw);
+  if (!t) return null;
+  const at = (raw as Record<string, unknown>).clearedAt;
+  return { ...t, clearedAt: typeof at === "number" && Number.isFinite(at) ? at : 0 };
+}
+
+function parseTrash(raw: string | null): Trashed[] {
+  if (!raw) return [];
+  const parsed: unknown = JSON.parse(raw);
+  if (!Array.isArray(parsed)) return [];
+  return parsed.map(normalizeTrashed).filter((t): t is Trashed => t !== null);
+}
+
 async function load() {
   try {
-    todos.set(parseTodos(await Storage.getItem(STORE_KEY)));
+    const [list, bin] = await Promise.all([Storage.getItem(STORE_KEY), Storage.getItem(TRASH_KEY)]);
+    todos.set(parseTodos(list));
+    trash.set(parseTrash(bin));
   } catch (e) {
     notice.set("读取存档失败：" + errorMessage(e));
   }
@@ -371,6 +397,9 @@ async function load() {
 function save() {
   Storage.setItem(STORE_KEY, JSON.stringify(todos())).catch((e) => {
     notice.set("保存失败：" + errorMessage(e));
+  });
+  Storage.setItem(TRASH_KEY, JSON.stringify(trash())).catch((e) => {
+    notice.set("回收站保存失败：" + errorMessage(e));
   });
 }
 
@@ -413,17 +442,30 @@ function toggleTodo(id: string) {
   patchTodo(id, { done: !t.done });
 }
 
-function removeTodo(id: string) {
-  const t = todos().find((item) => item.id === id);
-  if (t?.eventId) void Cal.remove(t.eventId);
-  todos.update((list) => list.filter((item) => item.id !== id));
+/* 把几条任务挪进回收站。写进日历的事件先留着 —— 恢复了还能接上；只有彻底删除
+   才去动日历。 */
+function moveToTrash(items: Todo[]) {
+  if (!items.length) return;
+  const now = Date.now();
+  const ids = new Set(items.map((t) => t.id));
+  const kept = [...items.map((t) => ({ ...t, clearedAt: now })), ...trash()];
+  /* 超出上限的老条目直接挤掉，它们的日历事件一并删掉 */
+  for (const t of kept.slice(TRASH_MAX)) if (t.eventId) void Cal.remove(t.eventId);
+  trash.set(kept.slice(0, TRASH_MAX));
+  todos.update((list) => list.filter((t) => !ids.has(t.id)));
   expanded.update((m) => {
     const next = { ...m };
-    delete next[id];
+    for (const id of ids) delete next[id];
     return next;
   });
   save();
-  notice.set("已删除");
+}
+
+function removeTodo(id: string) {
+  const t = todos().find((item) => item.id === id);
+  if (!t) return;
+  moveToTrash([t]);
+  notice.set("已移入回收站：" + t.text);
 }
 
 function clearDone() {
@@ -432,15 +474,49 @@ function clearDone() {
     notice.set("没有已完成的条目");
     return;
   }
-  for (const t of done) if (t.eventId) void Cal.remove(t.eventId);
-  todos.update((list) => list.filter((t) => !t.done));
-  expanded.update((m) => {
-    const next = { ...m };
-    for (const t of done) delete next[t.id];
-    return next;
-  });
+  moveToTrash(done);
+  notice.set("已移入回收站 " + done.length + " 项已完成");
+}
+
+/* 从回收站捞回来：放回列表最上面（已完成的照样沉底）。 */
+function restoreTodo(id: string) {
+  const t = trash().find((item) => item.id === id);
+  if (!t) return;
+  const todo: Todo = {
+    id: t.id,
+    text: t.text,
+    done: t.done,
+    important: t.important,
+    urgent: t.urgent,
+    dueAt: t.dueAt,
+    eventId: t.eventId,
+  };
+  trash.update((list) => list.filter((item) => item.id !== id));
+  todos.update((list) => [todo, ...list]);
   save();
-  notice.set("已清除 " + done.length + " 项已完成");
+  notice.set("已恢复：" + todo.text);
+}
+
+/* 彻底删除：这一条真的没了，它写进日历的事件也跟着删。 */
+function purgeTodo(id: string) {
+  const t = trash().find((item) => item.id === id);
+  if (!t) return;
+  if (t.eventId) void Cal.remove(t.eventId);
+  trash.update((list) => list.filter((item) => item.id !== id));
+  save();
+  notice.set("已彻底删除：" + t.text);
+}
+
+function emptyTrash() {
+  const list = trash();
+  if (!list.length) {
+    notice.set("回收站是空的");
+    return;
+  }
+  for (const t of list) if (t.eventId) void Cal.remove(t.eventId);
+  trash.set([]);
+  save();
+  notice.set("已清空回收站 " + list.length + " 项");
 }
 
 function cycleQuadrant(id: string) {
@@ -929,6 +1005,8 @@ function BarPanel(props: { win: Win }) {
 
 function Chip(props: {
   label: string;
+  /* 要跟着信号变的文字（比如回收站条数）；不给就用 label */
+  labelWhen?: () => string;
   color: () => string;
   active?: () => boolean;
   onPress: () => void;
@@ -951,7 +1029,9 @@ function Chip(props: {
         borderColor: props.active?.() ? props.color() : "transparent",
       }}
     >
-      <Text style={{ fontFamily: MONO, fontSize: 10, color: props.color() }}>{props.label}</Text>
+      <Text style={{ fontFamily: MONO, fontSize: 10, color: props.color() }}>
+        {props.labelWhen ? props.labelWhen() : props.label}
+      </Text>
     </View>
   );
 }
@@ -1316,6 +1396,62 @@ function CalendarView() {
   );
 }
 
+function TrashRow(props: { id: string }) {
+  const item = () => trash().find((t) => t.id === props.id);
+  const text = () => item()?.text ?? "";
+  const when = () => {
+    const t = item();
+    return t ? dueLabel(t.clearedAt, clock()) : "";
+  };
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 8,
+        paddingVertical: 6,
+        paddingHorizontal: 8,
+        borderRadius: RADIUS_CELL,
+        borderCurve: "continuous",
+        backgroundColor: CELL,
+      }}
+    >
+      <View style={{ width: 3, alignSelf: "stretch", borderRadius: 2, backgroundColor: PANEL_BORDER }} />
+      <View style={{ flex: 1, gap: 3 }}>
+        <Text
+          style={{ fontFamily: MONO, fontSize: 12, color: TEXT, numberOfLines: 2 }}
+          accessibilityLabel={"回收站条目 " + text()}
+        >
+          {text()}
+        </Text>
+        <Text style={{ fontFamily: MONO, fontSize: 10, color: MUTED }}>{"清除于 " + when()}</Text>
+      </View>
+      <Chip label="恢复" color={() => GREEN} onPress={() => restoreTodo(props.id)} a11y={"恢复 " + text()} />
+      <Chip
+        label="彻底删除"
+        color={() => RED}
+        onPress={() => purgeTodo(props.id)}
+        a11y={"彻底删除 " + text()}
+      />
+    </View>
+  );
+}
+
+function TrashView() {
+  return (
+    <View style={{ gap: 5 }}>
+      <Each of={trash()} key={(t) => t.id}>
+        {(t) => <TrashRow id={t().id} />}
+      </Each>
+      <If when={trash().length === 0}>
+        <View style={{ paddingVertical: 26, alignItems: "center" }}>
+          <Text style={{ fontFamily: MONO, fontSize: 11, color: GREY }}>回收站是空的</Text>
+        </View>
+      </If>
+    </View>
+  );
+}
+
 function FullPanel(props: { win: Win }) {
   const win = props.win;
   return (
@@ -1438,20 +1574,30 @@ function FullPanel(props: { win: Win }) {
 
       {/* 列表 */}
       <Scroll style={{ flex: 1 }} contentStyle={{ gap: 5 }}>
-        <If when={filter() === "calendar"} else={
-          <View style={{ gap: 5 }}>
-            <Each of={visible()} key={(t) => t.id}>
-              {(t) => <TodoRow id={t().id} />}
-            </Each>
-            <If when={visible().length === 0}>
-              <View style={{ paddingVertical: 26, alignItems: "center" }}>
-                <Text style={{ fontFamily: MONO, fontSize: 11, color: GREY }}>
-                  {todos().length === 0 ? "还没有待办，先加一条" : "这个筛选下没有条目"}
-                </Text>
-              </View>
+        <If
+          when={filter() === "calendar"}
+          else={
+            <If
+              when={filter() === "trash"}
+              else={
+                <View style={{ gap: 5 }}>
+                  <Each of={visible()} key={(t) => t.id}>
+                    {(t) => <TodoRow id={t().id} />}
+                  </Each>
+                  <If when={visible().length === 0}>
+                    <View style={{ paddingVertical: 26, alignItems: "center" }}>
+                      <Text style={{ fontFamily: MONO, fontSize: 11, color: GREY }}>
+                        {todos().length === 0 ? "还没有待办，先加一条" : "这个筛选下没有条目"}
+                      </Text>
+                    </View>
+                  </If>
+                </View>
+              }
+            >
+              <TrashView />
             </If>
-          </View>
-        }>
+          }
+        >
           <CalendarView />
         </If>
       </Scroll>
@@ -1467,6 +1613,10 @@ function FullPanel(props: { win: Win }) {
           {(f) => (
             <Chip
               label={f().label}
+              /* 回收站把条数带在标签上：清掉的东西一眼看得见还剩多少 */
+              labelWhen={
+                f().id === "trash" ? () => (trash().length ? "回收站 " + trash().length : "回收站") : undefined
+              }
               color={() => (filter() === f().id ? GREEN : MUTED)}
               active={() => filter() === f().id}
               onPress={() => {
@@ -1478,14 +1628,14 @@ function FullPanel(props: { win: Win }) {
           )}
         </Each>
         <Text
-          onPress={() => clearDone()}
+          onPress={() => (filter() === "trash" ? emptyTrash() : clearDone())}
           role="button"
-          accessibilityLabel="清除已完成"
+          accessibilityLabel={filter() === "trash" ? "清空回收站" : "清除已完成"}
           hoverStyle={{ opacity: 0.75 }}
           activeStyle={{ opacity: 0.5 }}
           style={{ fontFamily: MONO, fontSize: 9, color: GREY, paddingHorizontal: 6, paddingVertical: 3 }}
         >
-          清除
+          {filter() === "trash" ? "清空" : "清除"}
         </Text>
       </View>
 

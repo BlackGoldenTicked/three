@@ -1,6 +1,7 @@
 import { expect, open, test } from "nsh/test";
 
 const KEY = "three.todos";
+const TRASH = "three.trash";
 const SEED = JSON.stringify([
   { id: "a", text: "买牛奶", done: false },
   { id: "b", text: "写周报", done: true },
@@ -59,13 +60,61 @@ test("filters the list", async () => {
   expect(app.texts()).toContain("写周报");
 });
 
-test("clears the done todos", async () => {
+test("clears the done todos into the trash", async () => {
   const app = await open("./App.tsx", { storage: { [KEY]: SEED } });
   await app.waitFor("text:写周报");
   await app.press("label:清除已完成");
   expect(app.texts()).not.toContain("写周报");
-  expect(app.texts()).toContain("已清除 1 项已完成");
+  expect(app.texts()).toContain("已移入回收站 1 项已完成");
   expect(JSON.parse(app.storage()[KEY])).toHaveLength(1);
+  /* 没真删：进了回收站，标签上带着条数 */
+  const bin = JSON.parse(app.storage()[TRASH]);
+  expect(bin).toHaveLength(1);
+  expect(bin[0].text).toBe("写周报");
+  expect(typeof bin[0].clearedAt).toBe("number");
+  expect(app.texts()).toContain("回收站 1");
+});
+
+test("a trashed todo can be restored", async () => {
+  const app = await open("./App.tsx", { storage: { [KEY]: SEED } });
+  await app.waitFor("text:写周报");
+  await app.press("label:清除已完成");
+  await app.press("label:筛选 回收站");
+  await app.waitFor("label:恢复 写周报");
+  await app.press("label:恢复 写周报");
+  expect(JSON.parse(app.storage()[TRASH])).toHaveLength(0);
+  const saved = JSON.parse(app.storage()[KEY]);
+  expect(saved.map((t: { text: string }) => t.text)).toContain("写周报");
+  /* 恢复回来仍然是已完成 */
+  expect(saved.find((t: { text: string }) => t.text === "写周报").done).toBe(true);
+  await app.press("label:筛选 全部");
+  expect(app.texts()).toContain("写周报");
+});
+
+test("the trash can be emptied for good", async () => {
+  const app = await open("./App.tsx", { storage: { [KEY]: SEED } });
+  await app.waitFor("text:买牛奶");
+  /* 单条删除也是进回收站 */
+  await app.press("label:删除 买牛奶");
+  expect(JSON.parse(app.storage()[KEY])).toHaveLength(1);
+  expect(JSON.parse(app.storage()[TRASH])).toHaveLength(1);
+  await app.press("label:筛选 回收站");
+  await app.press("label:彻底删除 买牛奶");
+  expect(JSON.parse(app.storage()[TRASH])).toHaveLength(0);
+  expect(app.texts()).toContain("回收站是空的");
+});
+
+test("emptying the trash clears every trashed todo", async () => {
+  const app = await open("./App.tsx", { storage: { [KEY]: SEED } });
+  await app.waitFor("text:买牛奶");
+  await app.press("label:删除 买牛奶");
+  await app.press("label:清除已完成");
+  expect(JSON.parse(app.storage()[TRASH])).toHaveLength(2);
+  await app.press("label:筛选 回收站");
+  await app.press("label:清空回收站");
+  expect(JSON.parse(app.storage()[TRASH])).toHaveLength(0);
+  expect(JSON.parse(app.storage()[KEY])).toHaveLength(0);
+  expect(app.texts()).toContain("回收站是空的");
 });
 
 test("a todo without flags lands in the fourth quadrant and cycles", async () => {
